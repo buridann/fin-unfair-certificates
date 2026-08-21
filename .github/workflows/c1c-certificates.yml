@@ -1,0 +1,156 @@
+name: C1c certificate matrix
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  PYTHONHASHSEED: "0"
+  OPENBLAS_NUM_THREADS: "1"
+  OMP_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  TZ: UTC
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - run: python -m py_compile c1c/c1c_interval.py c1c/c1c_verify.py tools/merge_results.py tests/test_structure.py
+      - run: python tests/test_structure.py
+      - name: Numerical smoke cell
+        run: |
+          python c1c/c1c_verify.py 23 \
+            --shard-count 128 --shard-index 0 \
+            --outdir smoke/k23/shard000
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          result=json.loads(Path('smoke/k23/shard000/result.json').read_text())
+          assert result['status']=='complete' and result['fails']==0 and result['queue']==0
+          PY
+
+  control:
+    needs: tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Record environment
+        run: |
+          out="run/k23/shard$(printf '%02d' ${{ matrix.shard }})"
+          mkdir -p "$out"
+          python --version > "$out/environment.txt" 2>&1
+          python -m pip freeze >> "$out/environment.txt"
+          uname -a >> "$out/environment.txt"
+          lscpu >> "$out/environment.txt"
+          sha256sum c1c/c1c_verify.py c1c/c1c_interval.py c1c/c1_root_boxes.csv > "$out/source_SHA256SUMS"
+      - name: Run k=23 control shard
+        shell: bash
+        run: |
+          out="run/k23/shard$(printf '%02d' ${{ matrix.shard }})"
+          set +e
+          python c1c/c1c_verify.py 23 \
+            --shard-count 16 --shard-index ${{ matrix.shard }} \
+            --slice-seconds 20400 --outdir "$out" 2>&1 | tee "$out/stdout_stderr.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          echo "$status" > "$out/exit_code.txt"
+          sha256sum "$out"/* > "$out/artifact_SHA256SUMS"
+          exit "$status"
+      - name: Preserve control shard
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: c1c-k23-shard-${{ matrix.shard }}
+          path: run
+          retention-days: 90
+
+  targets:
+    needs: control
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        k: [25, 27, 29]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Record environment
+        run: |
+          out="run/k${{ matrix.k }}/shard$(printf '%02d' ${{ matrix.shard }})"
+          mkdir -p "$out"
+          python --version > "$out/environment.txt" 2>&1
+          python -m pip freeze >> "$out/environment.txt"
+          uname -a >> "$out/environment.txt"
+          lscpu >> "$out/environment.txt"
+          sha256sum c1c/c1c_verify.py c1c/c1c_interval.py c1c/c1_root_boxes.csv > "$out/source_SHA256SUMS"
+      - name: Run target shard
+        shell: bash
+        run: |
+          out="run/k${{ matrix.k }}/shard$(printf '%02d' ${{ matrix.shard }})"
+          set +e
+          python c1c/c1c_verify.py ${{ matrix.k }} \
+            --shard-count 16 --shard-index ${{ matrix.shard }} \
+            --slice-seconds 20400 --outdir "$out" 2>&1 | tee "$out/stdout_stderr.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          echo "$status" > "$out/exit_code.txt"
+          sha256sum "$out"/* > "$out/artifact_SHA256SUMS"
+          exit "$status"
+      - name: Preserve target shard
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: c1c-k${{ matrix.k }}-shard-${{ matrix.shard }}
+          path: run
+          retention-days: 90
+
+  merge:
+    needs: [control, targets]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: c1c-*
+          path: downloaded
+          merge-multiple: true
+      - run: python tools/merge_results.py downloaded --outdir merged --shards 16 --k 23 25 27 29
+      - uses: actions/upload-artifact@v4
+        with:
+          name: c1c-complete-certificate
+          path: |
+            downloaded
+            merged
+          retention-days: 90
