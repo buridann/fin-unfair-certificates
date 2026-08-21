@@ -1,4 +1,4 @@
-name: C1c certificate matrix
+name: C1c lower-degree certificate matrix
 
 on:
   workflow_dispatch:
@@ -29,25 +29,28 @@ jobs:
       - run: python -m pip install --disable-pip-version-check -r requirements.txt
       - run: python -m py_compile c1c/c1c_interval.py c1c/c1c_verify.py tools/merge_results.py tests/test_structure.py
       - run: python tests/test_structure.py
-      - name: Numerical smoke cell
+      - name: Numerical smoke cell at xmin=-30
         run: |
-          python c1c/c1c_verify.py 23 \
-            --shard-count 128 --shard-index 0 \
-            --outdir smoke/k23/shard000
+          python c1c/c1c_verify.py 7 \
+            --xmin -30 --shard-count 256 --shard-index 0 \
+            --outdir smoke/k7/shard000
           python - <<'PY'
           import json
           from pathlib import Path
-          result=json.loads(Path('smoke/k23/shard000/result.json').read_text())
+          result=json.loads(Path('smoke/k7/shard000/result.json').read_text())
+          manifest=json.loads(Path('smoke/k7/shard000/initial_manifest.json').read_text())
           assert result['status']=='complete' and result['fails']==0 and result['queue']==0
+          assert manifest['xmin']==-30.0 and manifest['initial_total']==143
           PY
 
-  control:
+  lower_degrees:
     needs: tests
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
+        k: [7, 9, 11, 13, 15, 17, 19, 21]
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     steps:
       - uses: actions/checkout@v4
@@ -56,53 +59,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: python -m pip install --disable-pip-version-check -r requirements.txt
-      - name: Record environment
-        run: |
-          out="run/k23/shard$(printf '%02d' ${{ matrix.shard }})"
-          mkdir -p "$out"
-          python --version > "$out/environment.txt" 2>&1
-          python -m pip freeze >> "$out/environment.txt"
-          uname -a >> "$out/environment.txt"
-          lscpu >> "$out/environment.txt"
-          sha256sum c1c/c1c_verify.py c1c/c1c_interval.py c1c/c1_root_boxes.csv > "$out/source_SHA256SUMS"
-      - name: Run k=23 control shard
-        shell: bash
-        run: |
-          out="run/k23/shard$(printf '%02d' ${{ matrix.shard }})"
-          set +e
-          python c1c/c1c_verify.py 23 \
-            --shard-count 16 --shard-index ${{ matrix.shard }} \
-            --slice-seconds 20400 --outdir "$out" 2>&1 | tee "$out/stdout_stderr.log"
-          status=${PIPESTATUS[0]}
-          set -e
-          echo "$status" > "$out/exit_code.txt"
-          sha256sum "$out"/* > "$out/artifact_SHA256SUMS"
-          exit "$status"
-      - name: Preserve control shard
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: c1c-k23-shard-${{ matrix.shard }}
-          path: run
-          retention-days: 90
-
-  targets:
-    needs: control
-    runs-on: ubuntu-24.04
-    timeout-minutes: 350
-    strategy:
-      fail-fast: false
-      matrix:
-        k: [25, 27, 29]
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-      - run: python -m pip install --disable-pip-version-check -r requirements.txt
-      - name: Record environment
+      - name: Record environment and exact proof-source hashes
         run: |
           out="run/k${{ matrix.k }}/shard$(printf '%02d' ${{ matrix.shard }})"
           mkdir -p "$out"
@@ -110,21 +67,22 @@ jobs:
           python -m pip freeze >> "$out/environment.txt"
           uname -a >> "$out/environment.txt"
           lscpu >> "$out/environment.txt"
+          printf 'git_commit=%s\n' "$(git rev-parse HEAD)" >> "$out/environment.txt"
           sha256sum c1c/c1c_verify.py c1c/c1c_interval.py c1c/c1_root_boxes.csv > "$out/source_SHA256SUMS"
-      - name: Run target shard
+      - name: Run lower-degree shard over the full nonanalytic-tail domain
         shell: bash
         run: |
           out="run/k${{ matrix.k }}/shard$(printf '%02d' ${{ matrix.shard }})"
           set +e
           python c1c/c1c_verify.py ${{ matrix.k }} \
-            --shard-count 16 --shard-index ${{ matrix.shard }} \
+            --xmin -30 --shard-count 16 --shard-index ${{ matrix.shard }} \
             --slice-seconds 20400 --outdir "$out" 2>&1 | tee "$out/stdout_stderr.log"
           status=${PIPESTATUS[0]}
           set -e
           echo "$status" > "$out/exit_code.txt"
           sha256sum "$out"/* > "$out/artifact_SHA256SUMS"
           exit "$status"
-      - name: Preserve target shard
+      - name: Preserve lower-degree shard
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -133,7 +91,7 @@ jobs:
           retention-days: 90
 
   merge:
-    needs: [control, targets]
+    needs: lower_degrees
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -141,15 +99,50 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
       - uses: actions/download-artifact@v4
         with:
           pattern: c1c-*
           path: downloaded
           merge-multiple: true
-      - run: python tools/merge_results.py downloaded --outdir merged --shards 16 --k 23 25 27 29
+      - name: Verify exact xmin=-30 shard manifests and box assignments
+        run: |
+          python - <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path('c1c').resolve()))
+          import c1c_verify as verify
+
+          root=Path('downloaded')
+          ks=(7,9,11,13,15,17,19,21)
+          shards=16
+          manifests={}
+          for path in root.rglob('initial_manifest.json'):
+              row=json.loads(path.read_text(encoding='utf-8'))
+              key=(int(row['k']),int(row['shard_index']))
+              assert key not in manifests, ('duplicate manifest',key,path)
+              manifests[key]=row
+          expected={(k,s) for k in ks for s in range(shards)}
+          assert set(manifests)==expected, ('manifest-set mismatch',sorted(expected-set(manifests)),sorted(set(manifests)-expected))
+          for k in ks:
+              boxes=verify.all_initial_boxes(k,-30.0)
+              assert len(boxes)==143
+              for s in range(shards):
+                  row=manifests[k,s]
+                  indices=[i for i in range(len(boxes)) if i%shards==s]
+                  encoded=[[format(v,'.17g') for v in boxes[i][0]] for i in indices]
+                  assert row['xmin']==-30.0
+                  assert row['initial_total']==len(boxes)
+                  assert row['assigned_indices']==indices
+                  assert row['assigned_boxes']==encoded
+          print('exact xmin=-30 manifests and box assignments verified')
+          PY
+      - run: python tools/merge_results.py downloaded --outdir merged --shards 16 --k 7 9 11 13 15 17 19 21
       - uses: actions/upload-artifact@v4
         with:
-          name: c1c-complete-certificate
+          name: c1c-lower-complete-certificate
           path: |
             downloaded
             merged
